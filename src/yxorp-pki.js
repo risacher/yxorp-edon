@@ -188,6 +188,15 @@ const defaultWSHandler = (err, req, socket, head) => {
 }
 
 const route = function (req) {
+    // Never pass on a client-supplied X-Forwarded-For.  The proxy.web() path
+    // overwrites it in onReq, but proxy.ws() copies req.headers verbatim, so
+    // without this a WebSocket upgrade could forge the client address that
+    // backends (e.g. ttyx -> fail2ban) rely on.
+    if (req.socket && req.socket.remoteAddress) {
+      req.headers['x-forwarded-for'] = req.socket.remoteAddress;
+    } else {
+      delete req.headers['x-forwarded-for'];
+    }
     if (req.headers[':authority']) { req.headers.host = req.headers[':authority'];}
     log('proxy',  'Incoming REQ:', req.socket.encrypted, req.headers.host, req.url, req.socket.remoteAddress, req.socket.localPort);
     log('proxy-headers', 'Incoming REQ Headers', JSON.stringify(req.headers));
