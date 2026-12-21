@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require('fs');
+const path = require('path');
 //const http = require('follow-redirects').http;
 const { Certificate, PrivateKey } = require('@fidm/x509')
 const http = require('http');
@@ -401,8 +402,9 @@ var optClientAuth = {
 
 var http_servers = [];;
 var https_servers = [];;
-var certwatcher;
-var certwatcher_resolved;
+var certwatchers = [];
+var cert_reload_timer;
+const CERT_RELOAD_DELAY = 2000; // ms of quiet before re-reading the cert files
 
 
 function init_http2(addr, port, opts) {
@@ -462,6 +464,7 @@ function init_http2(addr, port, opts) {
   let https_server = http2.createSecureServer(https_options).listen({'port': port,
                                                                      'host': addr});
   https_servers.push(https_server);
+  https_server.tls_options = https_options; // reused by reload_certs()
   https_server.iface_opts = opts;
   // Node's default keepAliveTimeout (5s) applies to the client-facing socket
   // for the HTTP/1.1 fallback path (allowHTTP1) — including the socket used
@@ -530,16 +533,53 @@ function init_http2(addr, port, opts) {
       });
     }
   });
-  if (certwatcher) { certwatcher.close(); certwatcher_resolved.close(); }
-  fs.realpath(config.serverCert,
-              (err, resolvedPath) => {
-                log('tls', `watching for changes on ${config.serverCert} and ${resolvedPath}`);
-                certwatcher_resolved = fs.watch(resolvedPath, {persistent: false}, init_http2);
-                certwatcher = fs.watch(config.serverCert, {persistent: false}, init_http2);
-              } )
 }
-                    
-                   
+
+// Swap a renewed cert into the running servers.  Existing connections are
+// untouched; new handshakes get the new cert.  On any error (unreadable file,
+// key that doesn't match the cert, ...) keep serving the old one.
+function reload_certs() {
+  try {
+    const key = fs.readFileSync(config.serverKey, 'utf8');
+    const cert = fs.readFileSync(config.serverCert, 'utf8');
+    if (https_servers.every((s) => s.tls_options.key === key && s.tls_options.cert === cert)) {
+      return;
+    }
+    const x509 = new X509Certificate(cert);
+    const validTo = new Date(x509.validTo);
+    const validFrom = new Date(x509.validFrom);
+    const updates = https_servers.map((server) => {
+      const options = { ...server.tls_options, key, cert, validTo, validFrom };
+      tls.createSecureContext(options); // throws if unusable, before any server is changed
+      return [server, options];
+    });
+    for (const [server, options] of updates) {
+      server.setSecureContext(options);
+      server.tls_options = options;
+      https_options = options; // listener checks validTo/validFrom here
+    }
+    log('tls', `reloaded cert on ${updates.length} server(s): ${x509.subject}, valid to ${validTo}`);
+  } catch (err) {
+    log('error', `cert reload failed, keeping the current cert: ${err.message}`);
+  }
+}
+
+// Watch the directories, not the files: certbot renews by repointing symlinks,
+// and a watch on the file itself follows the link to the old, unchanging target.
+// The delay lets certbot finish updating both the key and the cert.
+function watch_certs() {
+  certwatchers.forEach((w) => w.close());
+  const dirs = new Set([config.serverCert, config.serverKey].map((f) => path.dirname(f)));
+  certwatchers = [...dirs].map((dir) => {
+    log('tls', `watching for cert changes in ${dir}`);
+    const watcher = fs.watch(dir, {persistent: false}, () => {
+      clearTimeout(cert_reload_timer);
+      cert_reload_timer = setTimeout(reload_certs, CERT_RELOAD_DELAY);
+    });
+    watcher.on('error', (err) => log('error', `cert watcher on ${dir}: ${err.message}`));
+    return watcher;
+  });
+}
 
 function start_services() {
   http_servers.forEach((e,i,a)=>{e.close()});
@@ -576,6 +616,7 @@ function start_services() {
 }
 
 start_services();
+if (https_servers.length) { watch_certs(); }
 //init_https();
 
 // start REPL 
