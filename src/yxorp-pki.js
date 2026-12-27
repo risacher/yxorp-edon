@@ -463,6 +463,7 @@ function init_http2(addr, port, opts) {
   
   let https_server = http2.createSecureServer(https_options).listen({'port': port,
                                                                      'host': addr});
+  https_server.on('error', skip_if_in_use(addr, port));
   https_servers.push(https_server);
   https_server.tls_options = https_options; // reused by reload_certs()
   https_server.iface_opts = opts;
@@ -581,7 +582,23 @@ function watch_certs() {
   });
 }
 
+// If an address is already in use, keep serving on the others.  Only give up
+// if none is left, so that whatever started the proxy can try again.
+var listener_count = 0;
+function skip_if_in_use(addr, port) {
+  listener_count++;
+  return (err) => {
+    if (err.code !== 'EADDRINUSE') { throw err; }
+    log('error', `${addr}:${port} is already in use, skipping`);
+    if (--listener_count === 0) {
+      log('error', 'no address left to listen on');
+      process.exit(1);
+    }
+  };
+}
+
 function start_services() {
+  listener_count = 0;
   http_servers.forEach((e,i,a)=>{e.close()});
   http_servers = []
   https_servers.forEach((e,i,a)=>{e.close()});
@@ -598,6 +615,7 @@ function start_services() {
 	  console.log(`starting http server on ${addr}:${port}`);
 	  let server = http.createServer({ }).listen({"host": addr,
                                                       "port": parseInt(port,10)});
+          server.on('error', skip_if_in_use(addr, port));
           server.iface_opts = opts;
           // See the matching comment on https_server above — same fix,
           // same reasoning, for the plain-HTTP listener.
